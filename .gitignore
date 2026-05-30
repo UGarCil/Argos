@@ -1,0 +1,9 @@
+.venv*/
+*_papers/
+resources/
+hf_cache/
+chroma_db/
+.claude/
+__pycache__/
+*egg-info*
+*.ai

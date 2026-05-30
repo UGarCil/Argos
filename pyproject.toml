@@ -1,0 +1,54 @@
+[build-system]
+requires      = ["setuptools>=61", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name            = "argos_rag"
+version         = "0.1.0"
+description     = "Agent-based academic paper scraper with RAG retrieval (bge-m3 + ChromaDB)"
+readme          = "README.md"
+requires-python = ">=3.10"
+authors = [
+    { name = "Uriel" },
+]
+license = { text = "MIT" }
+keywords = ["rag", "scraping", "arxiv", "semantic-scholar", "bge-m3", "chromadb", "agents"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Operating System :: OS Independent",
+    "Intended Audience :: Science/Research",
+]
+
+dependencies = [
+    # Search engines + downloaders
+    "arxiv",
+    "semanticscholar",
+    "selenium",
+    "requests",
+
+    # PDF + RAG pipeline
+    "pdfplumber",
+    "transformers",
+    "torch",
+    "chromadb",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest",
+    "ruff",
+]
+
+[project.urls]
+Repository = "https://github.com/anthropics/argos"
+
+# ---------------------------------------------------------------------------
+# setuptools — src/ layout discovery
+# ---------------------------------------------------------------------------
+
+[tool.setuptools.packages.find]
+where   = ["src"]
+include = ["argos_rag*"]

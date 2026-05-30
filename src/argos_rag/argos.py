@@ -1,0 +1,302 @@
+"""
+argos.py
+--------
+`Argos` is the single user-facing entry point for the argos_rag package.
+
+One instance owns:
+    - the HuggingFace cache directory (configured before transformers loads)
+    - the Chroma vector store path + collection
+    - the resources directory (PDFs + catalog + manifest)
+    - the LLM backend choice + model id (for the research planner)
+    - the embedder bundle (lazy-loaded on first use, shared across both methods)
+
+Two public methods:
+    argos.rag_search(prompt, ...)      — plan queries, download papers, ingest
+    argos.rag_retrieve(query, ...)     — query the existing Chroma index
+
+Defaults
+--------
+Every path argument defaults to a cwd-relative location (`./resources`,
+`./chroma_db`, `./hf_cache`). This means a script that does
+
+    from argos_rag import Argos
+    argos = Argos()
+
+uses the caller's current working directory for all state. Pass explicit
+paths to anchor state somewhere else.
+"""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+from . import hf_cache
+
+if TYPE_CHECKING:
+    from .rag.embedder import Embedder
+    from .rag_retriever import ChunkResult
+
+
+# ---------------------------------------------------------------------------
+# Defaults — mirrors of the legacy main.py constants. Override per-instance
+# via the Argos constructor or per-call via method kwargs.
+# ---------------------------------------------------------------------------
+
+DEFAULT_RESOURCES_DIR = "./resources"
+DEFAULT_CHROMA_DB_DIR = "./chroma_db"
+DEFAULT_HF_CACHE_DIR  = "./hf_cache"
+
+DEFAULT_LLM_BACKEND = "lmstudio"
+DEFAULT_LLM_MODEL   = "google/gemma-4-e4b"
+
+DEFAULT_SEARCH_ENGINES = ("arxiv_browser", "semanticscholar")
+
+DEFAULT_NUM_PAPERS_PER_QUERY = 5
+DEFAULT_TARGET_QUERY_COUNT   = 5
+DEFAULT_PLANNER_MAX_ITERS    = 2
+
+DEFAULT_EMBEDDING_MODEL = "BAAI/bge-m3"
+DEFAULT_CHUNK_SIZE      = 512
+DEFAULT_CHUNK_OVERLAP   = 64
+
+
+# ---------------------------------------------------------------------------
+# Argos
+# ---------------------------------------------------------------------------
+
+class Argos:
+    """Stateful entry point for both halves of the argos_rag pipeline."""
+
+    def __init__(
+        self,
+        *,
+        # ── output paths (cwd-relative by default) ──────────────────────
+        resources_dir: str | os.PathLike = DEFAULT_RESOURCES_DIR,
+        chroma_db_dir: str | os.PathLike = DEFAULT_CHROMA_DB_DIR,
+        hf_cache_dir:  str | os.PathLike = DEFAULT_HF_CACHE_DIR,
+
+        # ── LLM (research planner) ──────────────────────────────────────
+        llm_backend: str          = DEFAULT_LLM_BACKEND,
+        llm_model:   str          = DEFAULT_LLM_MODEL,
+
+        # ── search behavior ─────────────────────────────────────────────
+        search_engines:           list[str] | tuple[str, ...] = DEFAULT_SEARCH_ENGINES,
+        num_papers_per_query:     int = DEFAULT_NUM_PAPERS_PER_QUERY,
+        target_query_count:       int = DEFAULT_TARGET_QUERY_COUNT,
+        planner_max_iters:        int = DEFAULT_PLANNER_MAX_ITERS,
+        semantic_scholar_api_key: str | None = None,
+
+        # ── RAG / embedding behavior ────────────────────────────────────
+        embedding_model: str = DEFAULT_EMBEDDING_MODEL,
+        chunk_size:      int = DEFAULT_CHUNK_SIZE,
+        chunk_overlap:   int = DEFAULT_CHUNK_OVERLAP,
+    ) -> None:
+        """Store config, configure the HF cache, and prepare lazy slots.
+
+        The embedder is NOT loaded here — it's lazy-loaded on the first
+        `rag_search` or `rag_retrieve` call so a quick instantiation
+        doesn't pay the bge-m3 download/load cost.
+        """
+        # ── normalise paths (relative inputs stay relative to caller cwd) ─
+        self.resources_dir = Path(resources_dir)
+        self.chroma_db_dir = Path(chroma_db_dir)
+        self.hf_cache_dir  = Path(hf_cache_dir)
+
+        # Configure HF_HOME before anything in the process touches transformers.
+        # The transformers/huggingface_hub libraries resolve the cache path on
+        # their first call and pin that resolution, so this MUST happen before
+        # any lazy import in load_tokenizer / load_embedder.
+        self.hf_cache_dir = hf_cache.configure(self.hf_cache_dir)
+
+        # ── LLM config ──────────────────────────────────────────────────
+        self.llm_backend = llm_backend
+        self.llm_model   = llm_model
+
+        # ── search config ──────────────────────────────────────────────
+        self.search_engines           = list(search_engines)
+        self.num_papers_per_query     = num_papers_per_query
+        self.target_query_count       = target_query_count
+        self.planner_max_iters        = planner_max_iters
+        self.semantic_scholar_api_key = semantic_scholar_api_key
+
+        # ── RAG config ──────────────────────────────────────────────────
+        self.embedding_model = embedding_model
+        self.chunk_size      = chunk_size
+        self.chunk_overlap   = chunk_overlap
+
+        # ── lazy state ──────────────────────────────────────────────────
+        # The bge-m3 bundle and the Chroma collection / RAGRetriever are
+        # created on demand so a configuration-only instantiation is cheap.
+        self._embedder: "Embedder | None" = None
+        self._retriever = None  # type: ignore[var-annotated]
+
+    # ── internal helpers ──────────────────────────────────────────────────
+
+    def _ensure_embedder(self) -> "Embedder":
+        """Load bge-m3 once per Argos instance; return the shared bundle."""
+        if self._embedder is None:
+            from .rag.embedder import load_embedder
+            print(f"[argos] loading embedder ({self.embedding_model})...")
+            self._embedder = load_embedder(model_name=self.embedding_model)
+            print(f"[argos] embedder ready on device: {self._embedder.device}")
+        return self._embedder
+
+    # ── public: gather + ingest ───────────────────────────────────────────
+
+    def rag_search(
+        self,
+        prompt: str,
+        *,
+        num_papers_per_query: int | None = None,
+        target_query_count:   int | None = None,
+        planner_max_iters:    int | None = None,
+        search_engines:       list[str] | None = None,
+        run_rag_ingestion:    bool = True,
+    ) -> dict:
+        """Plan queries → download papers → (optionally) embed + index.
+
+        Per-call kwargs override the instance defaults but don't mutate them,
+        so the same Argos object can drive different runs.
+
+        Args:
+            prompt:               High-level research question.
+            num_papers_per_query: Max PDFs per (engine, query) pair.
+            target_query_count:   Queries the planner should aim for.
+            planner_max_iters:    Critique→refine rounds in the planner.
+            search_engines:       Engines to traverse, in order.
+            run_rag_ingestion:    Set False to download only (skip embed/index).
+
+        Returns:
+            Summary dict with `plan` (list of queries), `download_totals`
+            (per-outcome counts across engines), and (if ingested) `ingest_tally`.
+        """
+        # Resolve effective per-call config.
+        num_papers   = num_papers_per_query if num_papers_per_query is not None else self.num_papers_per_query
+        target_count = target_query_count   if target_query_count   is not None else self.target_query_count
+        max_iters    = planner_max_iters    if planner_max_iters    is not None else self.planner_max_iters
+        engines      = list(search_engines) if search_engines       is not None else list(self.search_engines)
+
+        # ── Step 1 — plan ─────────────────────────────────────────────────
+        from .agents.research_planner import plan_queries
+        plan_path = self.resources_dir / "research_plan.json"
+        self.resources_dir.mkdir(parents=True, exist_ok=True)
+
+        print(f"[argos] planning queries with {self.llm_backend} ({self.llm_model})...")
+        plan = plan_queries(
+            user_prompt=prompt,
+            llm_name=self.llm_backend,
+            engines=engines,
+            target_count=target_count,
+            max_iterations=max_iters,
+            output_path=str(plan_path),
+        )
+        if not plan:
+            print("[argos] planner returned no queries; aborting.")
+            return {"plan": [], "download_totals": {}, "ingest_tally": None}
+
+        # ── Step 2 — prompt-index for traceability ────────────────────────
+        self._write_prompt_index(plan, self.resources_dir / "prompt_index.json")
+
+        # ── Step 3 — download via each (engine, query) pair ───────────────
+        from .paper_store import PaperStore
+        store = PaperStore(str(self.resources_dir))
+        totals = {"downloaded": 0, "already_in_store": 0, "failed": 0}
+
+        for engine in engines:
+            print(f"\n{'#' * 60}\n# Engine: {engine}\n{'#' * 60}")
+            for idx, item in enumerate(plan):
+                query = item["query"]
+                hints = item.get("engine_hints") or engines
+                if engine not in hints:
+                    print(f"[{engine}] skip prompt_{idx} (not hinted): {query!r}")
+                    continue
+                print(f"\n--- [{engine}] prompt_{idx}: {query!r} ---")
+                tally = self._dispatch_engine(engine, query, num_papers, store, idx)
+                for k, v in tally.items():
+                    totals[k] = totals.get(k, 0) + v
+
+        print(f"\n[argos] download totals: {totals}")
+
+        # ── Step 4 — RAG ingestion (optional) ─────────────────────────────
+        ingest_tally = None
+        if run_rag_ingestion:
+            print(f"\n{'#' * 60}\n# RAG ingestion\n{'#' * 60}")
+            from .rag.ingestor import ingest
+            ingest_tally = ingest(
+                resources_dir=str(self.resources_dir),
+                chunk_size=self.chunk_size,
+                chunk_overlap=self.chunk_overlap,
+                embedder=self._ensure_embedder(),
+                chroma_db_path=str(self.chroma_db_dir),
+            )
+
+        return {
+            "plan":            plan,
+            "download_totals": totals,
+            "ingest_tally":    ingest_tally,
+        }
+
+    # ── public: retrieve ──────────────────────────────────────────────────
+
+    def rag_retrieve(self, query: str, n_results: int = 5) -> list["ChunkResult"]:
+        """Return up to *n_results* chunks nearest to *query*.
+
+        Shares the embedder with `rag_search` so the bge-m3 model is loaded
+        at most once per Argos instance.
+
+        Raises ValueError if *query* is empty / whitespace.
+        """
+        if self._retriever is None:
+            from .rag_retriever import RAGRetriever
+            self._retriever = RAGRetriever(
+                chroma_path=str(self.chroma_db_dir),
+                embedder=self._ensure_embedder(),
+            )
+        return self._retriever.retrieve(query, n_results=n_results)
+
+    # ── internals ─────────────────────────────────────────────────────────
+
+    def _dispatch_engine(
+        self,
+        engine:     str,
+        query:      str,
+        num_papers: int,
+        store,
+        prompt_idx: int,
+    ):
+        """Route one (engine, query) call to its downloader.
+
+        Kept inline rather than in a separate module so the engine→module
+        mapping lives next to Argos and is easy to extend.
+        """
+        if engine == "arxiv":
+            from .search_engines import arxiv_downloader
+            return arxiv_downloader.run(query, num_papers, store, prompt_idx)
+        if engine == "semanticscholar":
+            from .search_engines import semantic_scholar_downloader
+            return semantic_scholar_downloader.run(
+                query, num_papers, store, prompt_idx,
+                api_key=self.semantic_scholar_api_key,
+            )
+        if engine == "arxiv_browser":
+            from .search_engines import arxiv_browser_downloader
+            return arxiv_browser_downloader.run(query, num_papers, store, prompt_idx)
+        raise ValueError(f"Unknown search engine: {engine}")
+
+    def _write_prompt_index(self, plan: list[dict], path: Path) -> None:
+        """Persist prompt_idx → query metadata for downstream traceability."""
+        import json
+        path.parent.mkdir(parents=True, exist_ok=True)
+        index = {
+            f"prompt_{idx}": {
+                "query":        item["query"],
+                "rationale":    item.get("rationale", ""),
+                "engine_hints": item.get("engine_hints", []),
+            }
+            for idx, item in enumerate(plan)
+        }
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(index, f, indent=2, ensure_ascii=False)
+        print(f"[argos] wrote prompt index to {path}")
