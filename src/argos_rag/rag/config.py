@@ -80,3 +80,42 @@ MAX_LEADER_DOT_RUNS = 3
 # real sentences) while culling references / dense tables / index pages.
 MIN_ALPHABETIC_RATIO = 0.5
 MIN_SENTENCES        = 2
+
+# Longest unbroken alphabetic run allowed in a chunk. Catches PDF-extraction
+# pathologies where word boundaries are lost ("Incorporatinglightweight..."),
+# which the other rules don't detect (high alphabetic ratio, real sentence
+# punctuation elsewhere in the chunk). The longest legitimate English/Latin
+# compounds top out around 28 characters; 30 is a safe default. Override
+# per-Argos-instance via the `max_word_length` kwarg for corpora with raw
+# biosequences (proteins, DNA), where runs of 50+ residues are normal.
+MAX_WORD_LENGTH = 30
+
+# Reference-marker density (matches per 100 characters) above which a chunk
+# is treated as a reference-list residue and dropped. The pattern counts
+# citation brackets ([20]), DOIs (10.XXXX/...), four-digit years (1972-2099),
+# vol(issue): page-range tokens, and consecutive author-initial pairs
+# (J. D.). Real prose almost always scores well under 1; a typical reference
+# list scores 2-4. Override per-Argos-instance via `ref_marker_max_density`
+# when ingesting heavily citation-dense literature reviews where this would
+# false-positive on the body text.
+REF_MARKER_MAX_DENSITY = 1.5
+
+# Acknowledgments / review-statement markers a chunk may contain before it
+# is treated as back-matter and dropped. Rule 5 uses a count threshold
+# (not density) because ack markers are sparse: a typical ack section has
+# 3-7 distinct markers regardless of length, while a real prose chunk
+# mentioning funding briefly has only 1. Threshold of 3 catches the canonical
+# "we thank ... supported by ... reviewed by ..." pattern without
+# false-positiving on a single-marker mention in a conclusion. Override via
+# `ack_marker_min_count` for corpora where back-matter style overlaps with
+# prose more than usual.
+ACK_MARKER_MIN_COUNT = 3
+
+# Pipe-character density (matches per 100 characters) above which a chunk is
+# treated as markdown-table residue and dropped. Marker (and occasionally
+# pdfplumber) re-emits multi-column or table-heavy PDF regions as markdown
+# tables full of `|` separators; chunked across the table, the result is
+# noise. Real prose has effectively zero pipes; even chunks containing
+# probability notation like `P(A|B)` rarely exceed 1.0. Threshold 2.0 leaves
+# headroom for the latter while reliably catching mangled tables.
+PIPE_CHAR_MAX_DENSITY = 2.0

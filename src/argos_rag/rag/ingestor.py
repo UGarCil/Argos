@@ -159,6 +159,12 @@ def ingest(
     embedder:               Embedder | None = None,
     chroma_db_path:         str = CHROMA_DB_PATH,
     chroma_collection_name: str = CHROMA_COLLECTION_NAME,
+    pdf_backend:            str = "pdfplumber",
+    pdf_converter           = None,
+    max_word_length:        int   | None = None,
+    ref_marker_max_density: float | None = None,
+    ack_marker_min_count:   int   | None = None,
+    pipe_char_max_density:  float | None = None,
 ) -> dict[str, int]:
     """Embed every PDF in *resources_dir*/pdfs/ and upsert into Chroma.
 
@@ -181,21 +187,36 @@ def ingest(
     """
     resources_path = Path(resources_dir).resolve()
     pdfs_dir       = resources_path / "pdfs"
+    text_dir       = resources_path / "text"
 
-    if not pdfs_dir.is_dir():
-        print(f"[rag] no pdfs/ directory at {pdfs_dir}; nothing to ingest.")
+    # Build paper_id -> source path map, preferring text/ over pdfs/. This
+    # is the "prefer TeX, fall back to PDF" rule from the engine design:
+    # whatever the TeX-source engine wrote wins because pylatexenc produces
+    # cleaner prose than pdfplumber.
+    files_by_paper: dict[str, Path] = {}
+    if text_dir.is_dir():
+        for p in sorted(text_dir.iterdir()):
+            if p.suffix.lower() in (".txt", ".md") and p.stem not in files_by_paper:
+                files_by_paper[p.stem] = p
+    text_count = len(files_by_paper)
+
+    if pdfs_dir.is_dir():
+        for p in sorted(pdfs_dir.iterdir()):
+            if p.suffix.lower() == ".pdf" and p.stem not in files_by_paper:
+                files_by_paper[p.stem] = p
+    pdf_count = len(files_by_paper) - text_count
+
+    if not files_by_paper:
+        print(f"[rag] no source files in {resources_path}; nothing to ingest.")
         return {"ingested": 0, "skipped_unchanged": 0, "skipped_no_text": 0,
                 "skipped_empty_after_filter": 0, "errors": 0}
 
-    pdf_paths = sorted(p for p in pdfs_dir.iterdir() if p.suffix.lower() == ".pdf")
-    if not pdf_paths:
-        print(f"[rag] no PDFs in {pdfs_dir}; nothing to ingest.")
-        return {"ingested": 0, "skipped_unchanged": 0, "skipped_no_text": 0,
-                "skipped_empty_after_filter": 0, "errors": 0}
+    source_paths = list(files_by_paper.values())
 
     catalog = _load_catalog(resources_path)
 
-    print(f"[rag] found {len(pdf_paths)} PDF(s) to consider in {pdfs_dir}")
+    print(f"[rag] found {len(source_paths)} source file(s) to consider "
+          f"({text_count} from text/, {pdf_count} from pdfs/)")
     print(f"[rag] chunk_size={chunk_size}, overlap={chunk_overlap}, batch={batch_size}")
 
     # Open Chroma first so we can read existing counts before paying the
@@ -224,52 +245,65 @@ def ingest(
         "errors":            0,
     }
 
-    for pdf_path in pdf_paths:
-        paper_id = pdf_path.stem
+    for source_path in source_paths:
+        paper_id = source_path.stem
         entry    = catalog.get(paper_id)
 
         # ── 1. Extract ────────────────────────────────────────────────────
+        # PDFs route through the configured backend (pdfplumber by default,
+        # marker if enabled by the caller). Text files always go through
+        # the plain-read path regardless of pdf_backend.
         try:
-            text = extract_text(str(pdf_path))
+            text = extract_text(
+                str(source_path),
+                pdf_backend=pdf_backend,
+                pdf_converter=pdf_converter,
+            )
         except ValueError as exc:
-            print(f"[rag] skipped (no text layer): {pdf_path.name} — {exc}")
+            print(f"[rag] skipped (no extractable text): {source_path.name} — {exc}")
             tally["skipped_no_text"] += 1
             continue
         except Exception as exc:  # noqa: BLE001
-            print(f"[rag] ERROR extracting {pdf_path.name}: {exc}")
+            print(f"[rag] ERROR extracting {source_path.name}: {exc}")
             tally["errors"] += 1
             continue
 
         # ── 2. Document-level cleanup (strip references + TOC lines) ─────
-        text = clean_extracted_text(text, verbose=True, name=pdf_path.name)
+        text = clean_extracted_text(text, verbose=True, name=source_path.name)
 
         # ── 3. Chunk ──────────────────────────────────────────────────────
         try:
             chunks = chunk_text(text, tokenizer, chunk_size, chunk_overlap)
         except Exception as exc:  # noqa: BLE001
-            print(f"[rag] ERROR chunking {pdf_path.name}: {exc}")
+            print(f"[rag] ERROR chunking {source_path.name}: {exc}")
             tally["errors"] += 1
             continue
 
         if not chunks:
-            print(f"[rag] skipped (zero chunks after tokenisation): {pdf_path.name}")
+            print(f"[rag] skipped (zero chunks after tokenisation): {source_path.name}")
             tally["skipped_no_text"] += 1
             continue
 
         # ── 4. Per-chunk quality filter ──────────────────────────────────
-        chunks, dropped = filter_chunks(chunks)
+        chunks, dropped = filter_chunks(
+            chunks,
+            max_word_length=max_word_length,
+            ref_marker_max_density=ref_marker_max_density,
+            ack_marker_min_count=ack_marker_min_count,
+            pipe_char_max_density=pipe_char_max_density,
+        )
         if dropped:
-            print(f"[chunk_filter] {pdf_path.name}: dropped {dropped} "
+            print(f"[chunk_filter] {source_path.name}: dropped {dropped} "
                   f"low-quality chunk(s); {len(chunks)} kept")
         if not chunks:
-            print(f"[rag] skipped (every chunk filtered out): {pdf_path.name}")
+            print(f"[rag] skipped (every chunk filtered out): {source_path.name}")
             tally["skipped_empty_after_filter"] += 1
             continue
 
         # ── 5. Skip if Chroma already holds the same number of chunks ────
         if existing_counts.get(paper_id) == len(chunks):
             print(f"[rag] skipped (unchanged, {len(chunks)} chunks already indexed): "
-                  f"{pdf_path.name}")
+                  f"{source_path.name}")
             tally["skipped_unchanged"] += 1
             continue
 
@@ -284,7 +318,7 @@ def ingest(
         try:
             vectors = embed_chunks(chunks, embedder, batch_size=batch_size)
         except Exception as exc:  # noqa: BLE001
-            print(f"[rag] ERROR embedding {pdf_path.name}: {exc}")
+            print(f"[rag] ERROR embedding {source_path.name}: {exc}")
             tally["errors"] += 1
             continue
 
@@ -292,7 +326,7 @@ def ingest(
         total = len(chunks)
         ids       = [make_chunk_id(paper_id, i) for i in range(total)]
         metadatas = [
-            _build_chunk_metadata(entry, paper_id, pdf_path.name, i, total)
+            _build_chunk_metadata(entry, paper_id, source_path.name, i, total)
             for i in range(total)
         ]
 
@@ -313,7 +347,7 @@ def ingest(
         try:
             index_chunks(ids, vectors, chunks, metadatas, collection)
         except Exception as exc:  # noqa: BLE001
-            print(f"[rag] ERROR indexing {pdf_path.name}: {exc}")
+            print(f"[rag] ERROR indexing {source_path.name}: {exc}")
             tally["errors"] += 1
             continue
 
@@ -323,7 +357,7 @@ def ingest(
 
         delta_msg = (f" (was {prior_count}, now {total})"
                      if prior_count and prior_count != total else "")
-        print(f"[rag] embedded {pdf_path.name}  ({total} chunks){delta_msg}  → indexed")
+        print(f"[rag] embedded {source_path.name}  ({total} chunks){delta_msg}  → indexed")
         tally["ingested"] += 1
 
     print(f"\n[rag] done. {tally}")

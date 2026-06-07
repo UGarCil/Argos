@@ -41,16 +41,17 @@ LLM_BACKEND = "lmstudio"
 LLM_MODEL   = "google/gemma-4-e4b"
 
 # What the planner should research
-PROMPT = "Multi-agent reinforcement learning for traffic signal control"
+PROMPT = "Multi-agent systems application examples in natural sciences, biology and chemistry"
 
 # What to ask of the indexed library after the search
-QUERY     = "How is coordination achieved between agents?"
-N_RESULTS = 5
+QUERY     = """How are reinforcement learning has been adapted to multi agent systems?"""
+N_RESULTS = 10
 
 # Search hyper-parameters
-SEARCH_ENGINES       = ["arxiv_browser", "semanticscholar"]
-NUM_PAPERS_PER_QUERY = 5
-TARGET_QUERY_COUNT   = 5
+# SEARCH_ENGINES       = ["arxiv_browser_texsource","arxiv_browser", "semanticscholar"]
+SEARCH_ENGINES       = ["arxiv_browser_texsource", "semanticscholar"]
+NUM_PAPERS_PER_QUERY = 0
+TARGET_QUERY_COUNT   = 5 # how many search queries should agent aim for
 PLANNER_MAX_ITERS    = 2
 
 # Phase toggles — flip either off to run only the other half
@@ -73,6 +74,8 @@ def main() -> None:
         num_papers_per_query=NUM_PAPERS_PER_QUERY,
         target_query_count=TARGET_QUERY_COUNT,
         planner_max_iters=PLANNER_MAX_ITERS,
+        pdf_backend="marker",
+        max_word_length=50
     )
 
     if DO_SEARCH:

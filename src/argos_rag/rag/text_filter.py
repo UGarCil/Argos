@@ -19,14 +19,40 @@ from __future__ import annotations
 import re
 
 
-# A "References" / "Bibliography" line on its own — typically with optional
-# section numbering. Matched line-anchored (multiline) so we don't get false
-# positives on inline mentions like "see references therein" mid-paragraph.
+# Anchor for the bibliography section. Matches in two flavours:
+#
+#   Variant 1 — prose heading: "References" / "Bibliography" / etc. on its
+#   own line, with all the formatting decorators we've seen in the wild:
+#       * markdown headings produced by marker (`## References`)
+#       * bold/italic emphasis (`**References**`, `__Bibliography__`)
+#       * optional section number prefix ("5.", "5.1 ")
+#       * alternative section titles ("Cited Literature", "Works Cited",
+#         "Further Reading", "Notes and References")
+#
+#   Variant 2 — raw LaTeX commands that survived pylatexenc conversion of
+#   the TeX-source pipeline (`\bibliography{...}`, `\begin{thebibliography}`).
+#   These don't follow line-anchored prose conventions, so they're matched
+#   without the ^/$ anchors.
+#
+# We deliberately stay line-anchored on variant 1 to avoid false positives
+# on inline phrases like "see references therein" — that guard is what
+# survived from the original implementation.
 _REFS_HEADING_RE = re.compile(
-    r"(?im)^[ \t]*"                       # leading whitespace only (no newlines)
-    r"(?:\d+(?:\.\d+)*\s*\.?\s+)?"        # optional section number: "5." or "5.1 "
-    r"(?:references|bibliography)"
-    r"[ \t]*$",                           # trailing whitespace + line end
+    r"(?im)"
+    r"(?:"
+    # ── Variant 1: prose heading ────────────────────────────────────────
+    r"^[ \t]*"                              # line start + leading whitespace
+    r"(?:#{1,6}[ \t]+)?"                    # optional markdown heading "## "
+    r"(?:\*{1,2}|_{1,2})?"                  # optional bold/italic open
+    r"(?:\d+(?:\.\d+)*[ \t]*\.?[ \t]+)?"    # optional section number
+    r"(?:references|bibliography|cited\s+literature|works\s+cited|"
+        r"further\s+reading|notes\s+and\s+references)"
+    r"(?:\*{1,2}|_{1,2})?"                  # optional bold/italic close
+    r"[ \t]*$"                              # trailing whitespace + line end
+    # ── Variant 2: TeX command residue ─────────────────────────────────
+    r"|\\bibliography\{"
+    r"|\\begin\{thebibliography\}"
+    r")",
 )
 
 # Five or more consecutive dots. Real prose effectively never produces this;

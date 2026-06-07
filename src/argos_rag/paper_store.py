@@ -1,7 +1,7 @@
 """
 paper_store.py
 --------------
-Single shared PDF pool used by every search-engine downloader.
+Single shared download pool used by every search-engine downloader.
 
 A paper found by both arxiv and semantic-scholar (or by two different
 planner queries) collapses to one entry by a stable cross-engine
@@ -9,14 +9,25 @@ planner queries) collapses to one entry by a stable cross-engine
 
 Layout on disk:
     resources/
-      pdfs/<paper_id>.pdf      # the only place PDFs live
+      pdfs/<paper_id>.pdf      # PDF downloads from arxiv / s2 / arxiv_browser
+      text/<paper_id>.txt      # plain text from TeX-source engine (preferred at ingest time)
       catalog.json             # paper_id -> bibliographic metadata + sightings
       manifest.jsonl           # append-only: one line per sighting
 
+Format kinds
+------------
+The store knows two kinds:
+    "pdf"  — written by PDF-fetching engines (arxiv, arxiv_browser, semanticscholar)
+    "text" — written by the TeX-source engine after pylatexenc conversion
+
+`has(paper_id, kind="pdf")` is engine-specific: each engine checks whether
+its own format is already present and skips its own download accordingly.
+The "prefer text over pdf" rule lives downstream in the ingestor, not here.
+
 Outcome vocabulary (the `outcome` arg of note()):
-    "downloaded"        — PDF just fetched into the pool on this sighting
-    "already_in_store"  — paper was already in the pool from a prior sighting
-    "failed"            — no PDF source worked on this sighting; not in pool
+    "downloaded"        — content just fetched into the pool on this sighting
+    "already_in_store"  — paper's same-format copy was already in the pool
+    "failed"            — couldn't get content this time
 """
 
 from __future__ import annotations
@@ -31,6 +42,7 @@ from typing import Literal
 
 
 Outcome = Literal["downloaded", "already_in_store", "failed"]
+Kind    = Literal["pdf", "text"]
 
 
 # ---------------------------------------------------------------------------
@@ -75,34 +87,42 @@ def derive_paper_id(
 # Store
 # ---------------------------------------------------------------------------
 
+_KIND_EXT = {"pdf": ".pdf", "text": ".txt"}
+
+
 class PaperStore:
     """Shared dedup pool. Construct once per orchestrator run."""
 
     def __init__(self, root: str | os.PathLike):
         self.root          = Path(root)
         self.pdfs_dir      = self.root / "pdfs"
+        self.text_dir      = self.root / "text"
         self.catalog_path  = self.root / "catalog.json"
         self.manifest_path = self.root / "manifest.jsonl"
 
         self.pdfs_dir.mkdir(parents=True, exist_ok=True)
+        self.text_dir.mkdir(parents=True, exist_ok=True)
         self._catalog: dict[str, dict] = self._load_catalog()
 
     # ── public API ────────────────────────────────────────────────────────
 
-    def has(self, paper_id: str) -> bool:
-        """True if a downloaded PDF for *paper_id* is already on disk.
+    def has(self, paper_id: str, kind: Kind = "pdf") -> bool:
+        """True if a *kind*-format copy of *paper_id* is already on disk.
 
-        Verifies the file exists, not just that the catalog mentions it —
-        the catalog can be stale if PDFs were deleted by hand.
+        Verifies the file exists, not just that the catalog claims it —
+        the catalog can be stale if files were deleted by hand. Each engine
+        checks its own format so the TeX engine can still download even
+        when a PDF copy is already cached (and vice versa).
         """
-        entry = self._catalog.get(paper_id)
-        if not entry or not entry.get("in_store"):
-            return False
-        return (self.pdfs_dir / entry["pdf_filename"]).exists()
+        return self.path_for(paper_id, kind=kind).exists()
 
-    def path_for(self, paper_id: str) -> Path:
+    def path_for(self, paper_id: str, kind: Kind = "pdf") -> Path:
         """Destination path a downloader should write to for *paper_id*."""
-        return self.pdfs_dir / f"{paper_id}.pdf"
+        if kind == "pdf":
+            return self.pdfs_dir / f"{paper_id}{_KIND_EXT[kind]}"
+        if kind == "text":
+            return self.text_dir / f"{paper_id}{_KIND_EXT[kind]}"
+        raise ValueError(f"Unknown kind: {kind!r}")
 
     def note(
         self,
@@ -110,6 +130,7 @@ class PaperStore:
         bib:      dict,
         found_by: dict,
         outcome:  Outcome,
+        kind:     Kind = "pdf",
     ) -> None:
         """Record one sighting of *paper_id*.
 
@@ -120,33 +141,42 @@ class PaperStore:
                       existing entries — never overwrites known fields.
             found_by: {"engine": str, "prompt_idx": int, "query": str}.
             outcome:  See module docstring.
+            kind:     Which format this sighting concerns. Tracks per-format
+                      availability in the catalog so consumers can ask
+                      "does the text version exist?" without touching disk.
         """
-        now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        now      = datetime.now(timezone.utc).isoformat(timespec="seconds")
         in_store = outcome in ("downloaded", "already_in_store")
+        filename_field = "pdf_filename" if kind == "pdf" else "text_filename"
 
         entry = self._catalog.get(paper_id)
         if entry is None:
             entry = {
                 "paper_id":       paper_id,
                 **{k: v for k, v in bib.items() if v is not None},
-                "pdf_filename":   f"{paper_id}.pdf" if in_store else None,
+                "pdf_filename":   None,
+                "text_filename":  None,
                 "in_store":       in_store,
                 "first_seen":     now,
                 "first_seen_via": dict(found_by),
                 "sightings":      [],
             }
+            if in_store:
+                entry[filename_field] = f"{paper_id}{_KIND_EXT[kind]}"
             self._catalog[paper_id] = entry
         else:
             # Fill any missing bib fields from this sighting (don't clobber).
             for k, v in bib.items():
                 if v is not None and entry.get(k) in (None, ""):
                     entry[k] = v
-            # Promote to in_store if this sighting downloaded it.
-            if in_store and not entry.get("in_store"):
-                entry["in_store"]     = True
-                entry["pdf_filename"] = f"{paper_id}.pdf"
+            if in_store:
+                entry["in_store"] = True
+                if entry.get(filename_field) is None:
+                    entry[filename_field] = f"{paper_id}{_KIND_EXT[kind]}"
 
-        entry["sightings"].append({**found_by, "outcome": outcome, "timestamp": now})
+        entry["sightings"].append({
+            **found_by, "outcome": outcome, "kind": kind, "timestamp": now,
+        })
 
         # Append manifest line and flush catalog atomically-enough for a
         # local single-writer workflow.
@@ -155,6 +185,7 @@ class PaperStore:
             "paper_id":  paper_id,
             **found_by,
             "outcome":   outcome,
+            "kind":      kind,
         })
         self._flush_catalog()
 

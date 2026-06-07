@@ -34,12 +34,21 @@ dependencies = [
     "transformers",
     "torch",
     "chromadb",
+
+    # TeX-source engine
+    "pylatexenc",
 ]
 
 [project.optional-dependencies]
 dev = [
     "pytest",
     "ruff",
+]
+# Higher-quality (but slower + heavier) PDF text extraction via the marker
+# ML pipeline. Replaces pdfplumber globally when Argos(pdf_backend="marker").
+# First run downloads ~3-5GB of model checkpoints into hf_cache/.
+pdf-quality = [
+    "marker-pdf",
 ]
 
 [project.urls]

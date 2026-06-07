@@ -61,6 +61,38 @@ DEFAULT_EMBEDDING_MODEL = "BAAI/bge-m3"
 DEFAULT_CHUNK_SIZE      = 512
 DEFAULT_CHUNK_OVERLAP   = 64
 
+# PDF extraction backend. "pdfplumber" is fast + dependency-free but loses
+# word boundaries on tight-kerned multi-column PDFs. "marker" produces much
+# cleaner output (real word boundaries, preserved structure) but is ~5-10x
+# slower per page and requires `pip install argos_rag[pdf-quality]`.
+DEFAULT_PDF_BACKEND = "pdfplumber"
+
+# Longest unbroken alphabetic run a chunk may contain before chunk_filter
+# drops it. Catches PDF-extraction pathologies where word boundaries are
+# lost ("Incorporatinglightweight..."). 30 is conservative for English-only
+# corpora; raise to ~50 if your corpus includes raw biosequence dumps.
+# None = use chunk_filter's config default.
+DEFAULT_MAX_WORD_LENGTH: int | None = None
+
+# Reference-marker density threshold (matches per 100 chars) above which a
+# chunk is treated as bibliography residue and dropped. Defense in depth
+# behind text_filter.strip_references for cases where the heading wasn't
+# detected. None = use chunk_filter's config default (1.5).
+DEFAULT_REF_MARKER_MAX_DENSITY: float | None = None
+
+# Acknowledgments-marker count above which a chunk is treated as back-matter
+# (acknowledgments, review statement, funding declaration, author contribs)
+# and dropped. Count-based (not density-based) because ack markers are
+# sparse — see chunk_filter.is_low_quality for the rationale. None = use
+# chunk_filter's config default (3).
+DEFAULT_ACK_MARKER_MIN_COUNT: int | None = None
+
+# Pipe-character density (`|` per 100 chars) above which a chunk is treated
+# as markdown-table residue. Catches marker's output for table-heavy pages
+# that the chunker split across cells. None = use chunk_filter's config
+# default (2.0).
+DEFAULT_PIPE_CHAR_MAX_DENSITY: float | None = None
+
 
 # ---------------------------------------------------------------------------
 # Argos
@@ -89,9 +121,14 @@ class Argos:
         semantic_scholar_api_key: str | None = None,
 
         # ── RAG / embedding behavior ────────────────────────────────────
-        embedding_model: str = DEFAULT_EMBEDDING_MODEL,
-        chunk_size:      int = DEFAULT_CHUNK_SIZE,
-        chunk_overlap:   int = DEFAULT_CHUNK_OVERLAP,
+        embedding_model:        str           = DEFAULT_EMBEDDING_MODEL,
+        chunk_size:             int           = DEFAULT_CHUNK_SIZE,
+        chunk_overlap:          int           = DEFAULT_CHUNK_OVERLAP,
+        pdf_backend:            str           = DEFAULT_PDF_BACKEND,
+        max_word_length:        int   | None  = DEFAULT_MAX_WORD_LENGTH,
+        ref_marker_max_density: float | None  = DEFAULT_REF_MARKER_MAX_DENSITY,
+        ack_marker_min_count:   int   | None  = DEFAULT_ACK_MARKER_MIN_COUNT,
+        pipe_char_max_density:  float | None  = DEFAULT_PIPE_CHAR_MAX_DENSITY,
     ) -> None:
         """Store config, configure the HF cache, and prepare lazy slots.
 
@@ -122,15 +159,23 @@ class Argos:
         self.semantic_scholar_api_key = semantic_scholar_api_key
 
         # ── RAG config ──────────────────────────────────────────────────
-        self.embedding_model = embedding_model
-        self.chunk_size      = chunk_size
-        self.chunk_overlap   = chunk_overlap
+        self.embedding_model        = embedding_model
+        self.chunk_size             = chunk_size
+        self.chunk_overlap          = chunk_overlap
+        self.pdf_backend            = pdf_backend
+        self.max_word_length        = max_word_length
+        self.ref_marker_max_density = ref_marker_max_density
+        self.ack_marker_min_count   = ack_marker_min_count
+        self.pipe_char_max_density  = pipe_char_max_density
 
         # ── lazy state ──────────────────────────────────────────────────
-        # The bge-m3 bundle and the Chroma collection / RAGRetriever are
+        # The bge-m3 bundle, the marker converter, and the RAGRetriever are
         # created on demand so a configuration-only instantiation is cheap.
-        self._embedder: "Embedder | None" = None
-        self._retriever = None  # type: ignore[var-annotated]
+        self._embedder:      "Embedder | None" = None
+        self._retriever      = None  # type: ignore[var-annotated]
+        # Pre-loaded marker pdf converter, only populated when
+        # pdf_backend == "marker" AND a rag_search actually needs to read PDFs.
+        self._pdf_converter  = None
 
     # ── internal helpers ──────────────────────────────────────────────────
 
@@ -142,6 +187,24 @@ class Argos:
             self._embedder = load_embedder(model_name=self.embedding_model)
             print(f"[argos] embedder ready on device: {self._embedder.device}")
         return self._embedder
+
+    def _ensure_pdf_converter(self):
+        """Load marker's PDF converter once per Argos instance.
+
+        Returns None when pdf_backend != "marker" so the ingestor falls
+        back to pdfplumber without further branching.
+
+        Marker is heavy (~3-5GB of model weights on first run, several
+        seconds to instantiate on subsequent runs). We hold the loaded
+        converter on the Argos instance so multiple rag_search() calls
+        share the cost.
+        """
+        if self.pdf_backend != "marker":
+            return None
+        if self._pdf_converter is None:
+            from .rag.chunker import load_marker_converter
+            self._pdf_converter = load_marker_converter()
+        return self._pdf_converter
 
     # ── public: gather + ingest ───────────────────────────────────────────
 
@@ -230,6 +293,12 @@ class Argos:
                 chunk_overlap=self.chunk_overlap,
                 embedder=self._ensure_embedder(),
                 chroma_db_path=str(self.chroma_db_dir),
+                pdf_backend=self.pdf_backend,
+                pdf_converter=self._ensure_pdf_converter(),
+                max_word_length=self.max_word_length,
+                ref_marker_max_density=self.ref_marker_max_density,
+                ack_marker_min_count=self.ack_marker_min_count,
+                pipe_char_max_density=self.pipe_char_max_density,
             )
 
         return {
@@ -283,6 +352,9 @@ class Argos:
         if engine == "arxiv_browser":
             from .search_engines import arxiv_browser_downloader
             return arxiv_browser_downloader.run(query, num_papers, store, prompt_idx)
+        if engine == "arxiv_browser_texsource":
+            from .search_engines import arxiv_browser_texsource_downloader
+            return arxiv_browser_texsource_downloader.run(query, num_papers, store, prompt_idx)
         raise ValueError(f"Unknown search engine: {engine}")
 
     def _write_prompt_index(self, plan: list[dict], path: Path) -> None:

@@ -49,7 +49,7 @@ Hard rules:
   "engine_hints" (array of strings; subset of: {engines_csv}).
 - Prefer 4-8 queries total unless the user asks otherwise. Each query should
   cover a distinct angle (core technique, application, evaluation, related work).
-- Queries should be 3-8 keywords. No full sentences. No quotation marks around
+- Queries should be 3-4 keywords. No full sentences. No quotation marks around
   the whole query."""
 
 
