@@ -61,6 +61,11 @@ DEFAULT_EMBEDDING_MODEL = "BAAI/bge-m3"
 DEFAULT_CHUNK_SIZE      = 512
 DEFAULT_CHUNK_OVERLAP   = 64
 
+# Default ±k chunks pulled around each retrieval hit (same paper) so one cosine
+# match grows into the contiguous passage around it. 0 = no expansion (the
+# nearest-neighbour-only behaviour). Override per-instance or per rag_retrieve call.
+DEFAULT_NEIGHBOR_WINDOW = 0
+
 # PDF extraction backend. "pdfplumber" is fast + dependency-free but loses
 # word boundaries on tight-kerned multi-column PDFs. "marker" produces much
 # cleaner output (real word boundaries, preserved structure) but is ~5-10x
@@ -110,8 +115,9 @@ class Argos:
         hf_cache_dir:  str | os.PathLike = DEFAULT_HF_CACHE_DIR,
 
         # ── LLM (research planner) ──────────────────────────────────────
-        llm_backend: str          = DEFAULT_LLM_BACKEND,
-        llm_model:   str          = DEFAULT_LLM_MODEL,
+        llm_backend:  str        = DEFAULT_LLM_BACKEND,
+        llm_model:    str        = DEFAULT_LLM_MODEL,
+        llm_base_url: str | None = None,
 
         # ── search behavior ─────────────────────────────────────────────
         search_engines:           list[str] | tuple[str, ...] = DEFAULT_SEARCH_ENGINES,
@@ -124,11 +130,13 @@ class Argos:
         embedding_model:        str           = DEFAULT_EMBEDDING_MODEL,
         chunk_size:             int           = DEFAULT_CHUNK_SIZE,
         chunk_overlap:          int           = DEFAULT_CHUNK_OVERLAP,
+        neighbor_window:        int           = DEFAULT_NEIGHBOR_WINDOW,
         pdf_backend:            str           = DEFAULT_PDF_BACKEND,
         max_word_length:        int   | None  = DEFAULT_MAX_WORD_LENGTH,
         ref_marker_max_density: float | None  = DEFAULT_REF_MARKER_MAX_DENSITY,
         ack_marker_min_count:   int   | None  = DEFAULT_ACK_MARKER_MIN_COUNT,
         pipe_char_max_density:  float | None  = DEFAULT_PIPE_CHAR_MAX_DENSITY,
+        free_pdf_converter_after_ingest: bool = False,
     ) -> None:
         """Store config, configure the HF cache, and prepare lazy slots.
 
@@ -148,8 +156,9 @@ class Argos:
         self.hf_cache_dir = hf_cache.configure(self.hf_cache_dir)
 
         # ── LLM config ──────────────────────────────────────────────────
-        self.llm_backend = llm_backend
-        self.llm_model   = llm_model
+        self.llm_backend  = llm_backend
+        self.llm_model    = llm_model
+        self.llm_base_url = llm_base_url
 
         # ── search config ──────────────────────────────────────────────
         self.search_engines           = list(search_engines)
@@ -162,11 +171,17 @@ class Argos:
         self.embedding_model        = embedding_model
         self.chunk_size             = chunk_size
         self.chunk_overlap          = chunk_overlap
+        self.neighbor_window        = neighbor_window
         self.pdf_backend            = pdf_backend
         self.max_word_length        = max_word_length
         self.ref_marker_max_density = ref_marker_max_density
         self.ack_marker_min_count   = ack_marker_min_count
         self.pipe_char_max_density  = pipe_char_max_density
+        # When True, drop the marker converter (and free its VRAM) after each
+        # ingestion. Useful when a co-located LLM server needs the GPU back;
+        # costs a converter reload on the next ingest. Default False keeps the
+        # converter resident across ingests (fast for back-to-back bulk runs).
+        self._free_pdf_converter_after_ingest = free_pdf_converter_after_ingest
 
         # ── lazy state ──────────────────────────────────────────────────
         # The bge-m3 bundle, the marker converter, and the RAGRetriever are
@@ -206,6 +221,28 @@ class Argos:
             self._pdf_converter = load_marker_converter()
         return self._pdf_converter
 
+    def _release_pdf_converter(self) -> None:
+        """Drop the cached marker converter and return its VRAM to the GPU.
+
+        Marker's surya models occupy several GB; held resident they starve a
+        co-located LLM server (e.g. LM Studio on the same card). Dropping the
+        reference and emptying the CUDA allocator's cache hands that memory back
+        to the driver so other processes can use it. The converter reloads on
+        the next ingest. No-op when nothing is loaded.
+        """
+        if self._pdf_converter is None:
+            return
+        self._pdf_converter = None
+        import gc
+        gc.collect()
+        try:
+            import torch
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except Exception:  # noqa: BLE001 — freeing is best-effort
+            pass
+        print("[argos] released marker converter (freed GPU memory)")
+
     # ── public: gather + ingest ───────────────────────────────────────────
 
     def rag_search(
@@ -217,6 +254,7 @@ class Argos:
         planner_max_iters:    int | None = None,
         search_engines:       list[str] | None = None,
         run_rag_ingestion:    bool = True,
+        force_reingest:       bool = False,
     ) -> dict:
         """Plan queries → download papers → (optionally) embed + index.
 
@@ -230,6 +268,11 @@ class Argos:
             planner_max_iters:    Critique→refine rounds in the planner.
             search_engines:       Engines to traverse, in order.
             run_rag_ingestion:    Set False to download only (skip embed/index).
+            force_reingest:       Re-extract + re-embed every PDF, including
+                                  papers already indexed. Default False skips
+                                  already-indexed papers before extraction (cheap
+                                  incremental ingest — essential for the marker
+                                  backend). Use True after a chunk_size change.
 
         Returns:
             Summary dict with `plan` (list of queries), `download_totals`
@@ -250,6 +293,8 @@ class Argos:
         plan = plan_queries(
             user_prompt=prompt,
             llm_name=self.llm_backend,
+            llm_model=self.llm_model,
+            llm_base_url=self.llm_base_url,
             engines=engines,
             target_count=target_count,
             max_iterations=max_iters,
@@ -299,7 +344,19 @@ class Argos:
                 ref_marker_max_density=self.ref_marker_max_density,
                 ack_marker_min_count=self.ack_marker_min_count,
                 pipe_char_max_density=self.pipe_char_max_density,
+                force_reingest=force_reingest,
             )
+
+        # New chunks were just written to Chroma and new rows to catalog.json.
+        # Drop the cached retriever so the next rag_retrieve rebuilds against the
+        # fresh index + catalog (cheap — the embedder is reused). Without this a
+        # search-then-retrieve in one session would miss everything just ingested.
+        if run_rag_ingestion:
+            self._retriever = None
+            # Optionally hand marker's GPU memory back (e.g. to a co-located LLM
+            # server) now that ingestion is done. Reloads on the next ingest.
+            if self._free_pdf_converter_after_ingest:
+                self._release_pdf_converter()
 
         return {
             "plan":            plan,
@@ -309,11 +366,25 @@ class Argos:
 
     # ── public: retrieve ──────────────────────────────────────────────────
 
-    def rag_retrieve(self, query: str, n_results: int = 5) -> list["ChunkResult"]:
-        """Return up to *n_results* chunks nearest to *query*.
+    def rag_retrieve(
+        self,
+        query: str,
+        n_results: int = 5,
+        neighbor_window: int | None = None,
+    ) -> list["ChunkResult"]:
+        """Return the *n_results* chunks nearest to *query*, plus their neighbours.
 
         Shares the embedder with `rag_search` so the bge-m3 model is loaded
         at most once per Argos instance.
+
+        Args:
+            query:           Natural-language question or keyword phrase.
+            n_results:       Number of cosine *seed* hits to retrieve.
+            neighbor_window: ±k same-paper chunks pulled around each seed so a
+                             hit grows into its contiguous passage. None uses the
+                             instance default (``self.neighbor_window``); 0 means
+                             seeds only. The return list therefore holds the
+                             seeds plus their neighbour chunks (distance=None).
 
         Raises ValueError if *query* is empty / whitespace.
         """
@@ -322,8 +393,13 @@ class Argos:
             self._retriever = RAGRetriever(
                 chroma_path=str(self.chroma_db_dir),
                 embedder=self._ensure_embedder(),
+                resources_dir=str(self.resources_dir),
             )
-        return self._retriever.retrieve(query, n_results=n_results)
+        window = self.neighbor_window if neighbor_window is None else neighbor_window
+        seeds = self._retriever.retrieve(query, n_results=n_results)
+        if window and window > 0:
+            return self._retriever.expand_with_neighbors(seeds, window)
+        return seeds
 
     # ── internals ─────────────────────────────────────────────────────────
 

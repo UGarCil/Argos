@@ -54,6 +54,10 @@ NUM_PAPERS_PER_QUERY = 0
 TARGET_QUERY_COUNT   = 5 # how many search queries should agent aim for
 PLANNER_MAX_ITERS    = 2
 
+# ±k neighbouring chunks pulled around each retrieval hit (same paper) so a
+# single cosine match grows into the contiguous passage around it. 0 = off.
+NEIGHBOR_WINDOW      = 1
+
 # Phase toggles — flip either off to run only the other half
 DO_SEARCH   = True    # gather + ingest new papers for PROMPT
 DO_RETRIEVE = True    # query the index for QUERY
@@ -74,6 +78,7 @@ def main() -> None:
         num_papers_per_query=NUM_PAPERS_PER_QUERY,
         target_query_count=TARGET_QUERY_COUNT,
         planner_max_iters=PLANNER_MAX_ITERS,
+        neighbor_window=NEIGHBOR_WINDOW,
         pdf_backend="marker",
         max_word_length=50
     )

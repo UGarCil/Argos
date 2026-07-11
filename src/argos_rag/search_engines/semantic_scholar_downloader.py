@@ -32,6 +32,7 @@ Usage:
 
 import json
 import os
+import shutil
 import time
 import urllib.request
 import urllib.error
@@ -57,7 +58,17 @@ FIELDS = ["title", "authors", "year", "openAccessPdf", "externalIds", "citationC
 DOWNLOAD_DELAY_SECONDS = 5.0
 
 # Timeout (seconds) for the SemanticScholar API client.
-API_TIMEOUT_SECONDS = 30
+API_TIMEOUT_SECONDS = 180
+
+# Per-read/connect timeout (seconds) for PDF downloads. urlretrieve has no
+# timeout and inherits the global socket default (None = block forever), which
+# let a stalled publisher server freeze the whole run. This bounds every socket
+# read, so a dead connection aborts (and falls back to ArXiv) instead of hanging
+# — while a slow-but-progressing transfer still completes.
+DOWNLOAD_TIMEOUT_SECONDS = 30
+
+# A real User-Agent — some publisher servers reject the default urllib agent.
+DOWNLOAD_USER_AGENT = "argos-rag/0.1 (+https://github.com/UGarCil/Argos)"
 
 # ArXiv PDF URL template used as a fallback when the direct link is blocked.
 # The ArXiv PDF endpoint is always open-access for papers hosted there.
@@ -172,21 +183,29 @@ def get_arxiv_id(paper: Paper) -> str | None:
     return ids.get("ArXiv")
 
 
-def try_download(url: str, filepath: str) -> bool:
+def try_download(url: str, filepath: str, timeout: float = DOWNLOAD_TIMEOUT_SECONDS) -> bool:
     """Attempt to download a PDF from *url* and save it to *filepath*.
+
+    Streams the response to disk with a per-read socket timeout so a stalled
+    server aborts after *timeout* seconds instead of blocking the run forever.
+    Redirects are followed by the default opener.
 
     Args:
         url:      The URL of the PDF to download.
         filepath: The full local path to save the file to.
+        timeout:  Per-connect/read timeout in seconds.
 
     Returns:
         True if the download succeeded, False otherwise.
     """
+    request = urllib.request.Request(url, headers={"User-Agent": DOWNLOAD_USER_AGENT})
     try:
-        urllib.request.urlretrieve(url, filepath)
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            with open(filepath, "wb") as out_file:
+                shutil.copyfileobj(response, out_file)
         return True
-    except Exception:  # noqa: BLE001
-        # Remove any partial file left behind by a failed download
+    except Exception:  # noqa: BLE001 — network/timeout/IO are all "download failed"
+        # Remove any partial file left behind by a failed/aborted download
         if os.path.exists(filepath):
             os.remove(filepath)
         return False

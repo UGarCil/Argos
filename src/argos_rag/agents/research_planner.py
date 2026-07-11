@@ -280,6 +280,8 @@ def plan_queries(
     user_prompt: str,
     llm_name: str = "lmstudio",
     *,
+    llm_model: str | None = None,
+    llm_base_url: str | None = None,
     engines: list[str] | None = None,
     target_count: int = 6,
     max_iterations: int = 3,
@@ -291,6 +293,10 @@ def plan_queries(
     Args:
         user_prompt:    The high-level research question driving the search.
         llm_name:       Backend name for `llm_entrypoints.get_llm`.
+        llm_model:      Optional model id forwarded to the backend. None keeps
+                        the backend's own default model.
+        llm_base_url:   Optional server URL forwarded to the backend. None keeps
+                        the backend's own default endpoint.
         engines:        Engines the planner may target. Defaults to both.
         target_count:   Suggested number of queries to aim for.
         max_iterations: Hard cap on refine loops. Loop exits early on GOOD verdict.
@@ -303,7 +309,15 @@ def plan_queries(
     if engines is None:
         engines = ["arxiv", "semanticscholar"]
 
-    llm    = get_llm(llm_name)
+    # Only forward overrides that were actually supplied so the backend's own
+    # defaults stay authoritative when the caller doesn't care.
+    backend_kwargs: dict = {}
+    if llm_model is not None:
+        backend_kwargs["model"] = llm_model
+    if llm_base_url is not None:
+        backend_kwargs["base_url"] = llm_base_url
+
+    llm    = get_llm(llm_name, **backend_kwargs)
     memory = PlannerMemory(user_prompt=user_prompt)
 
     # ── Iteration 0: initial generation ───────────────────────────────────

@@ -13,23 +13,28 @@ Layout this assumes (single shared pool):
 
 Idempotency
 -----------
-Two layers keep re-runs cheap and duplicate-free:
+Three layers keep re-runs cheap and duplicate-free:
   1. Chunk IDs are deterministic (`<paper_id>__chunk_<NNNN>`), so the
      `collection.upsert(...)` call in vector_store.index_chunks() rewrites
      identical rows instead of inserting parallel ones — there will never be
-     duplicates in Chroma even without the skip check below.
-  2. At the start of ingest() we read every existing (paper_id -> chunk_count)
-     pair from Chroma. For each PDF on disk, we extract + chunk to learn its
-     current chunk count and skip the embed/index step when the count matches
-     what's already indexed. Extraction + chunking is cheap; the expensive
-     part we skip is the model forward pass.
+     duplicates in Chroma even without the skip checks below.
+  2. Presence skip (default): at the start of ingest() we read every existing
+     (paper_id -> chunk_count) pair from Chroma. Any paper_id already present is
+     skipped *before extraction*, so an incremental ingest only ever pays the
+     extraction cost for genuinely new PDFs. This matters because for the marker
+     backend extraction (layout + OCR) is the expensive step — not the embedding
+     forward pass. Pass `force_reingest=True` to bypass this and re-process
+     everything (see below).
+  3. Count skip (only for papers being processed): after extract+chunk, a paper
+     whose chunk count already matches Chroma skips the embed/index step. With
+     the presence skip this now only fires for force_reingest runs.
 
-Why "compare counts" and not "skip if any chunks exist"
--------------------------------------------------------
-If you change `chunk_size` between runs, the same PDF will produce a
-different number of chunks. The count comparison auto-detects that mismatch
-and triggers a re-ingest, so the index stays internally consistent. A naive
-"skip if seen" check would leave stale chunks at the old size.
+When to use force_reingest
+--------------------------
+The presence skip intentionally does NOT re-ingest a paper already in the index.
+If you change `chunk_size` between runs (different chunk count) or a paper gets
+upgraded from PDF to cleaner TeX text, pass `force_reingest=True` so every
+source is re-extracted and the count comparison can detect and fix the mismatch.
 
 Failure handling: one bad PDF (scan-only, parser error, OOM) is logged and
 skipped — it must not abort the entire run.
@@ -78,29 +83,60 @@ def _load_catalog(resources_dir: Path) -> dict:
         return {}
 
 
+# ChromaDB's SQLite backend binds one variable per returned row, so a single
+# unbounded collection.get() raises "too many SQL variables" once the collection
+# exceeds SQLITE_MAX_VARIABLE_NUMBER (~32k) rows. We read the index in bounded
+# pages instead; the page size stays well under that ceiling.
+_CHUNK_SCAN_PAGE_SIZE = 5000
+
+
 def _existing_chunk_counts(collection) -> dict[str, int]:
     """Return {paper_id: number_of_chunks_indexed} for the whole collection.
 
     Used to short-circuit PDFs whose chunk count already matches what's on
-    disk — re-ingesting them would just upsert identical rows. We tolerate
-    chunks that have no paper_id in their metadata (manual inserts, schema
-    drift) by ignoring them — they won't block a re-ingest.
-    """
-    try:
-        data = collection.get(include=["metadatas"])
-    except Exception as exc:  # noqa: BLE001
-        # Fresh / corrupt collection: pretend it's empty so everything ingests.
-        print(f"[rag] WARN: could not read existing chunks ({exc}); "
-              f"treating collection as empty.")
-        return {}
+    disk — re-ingesting them would just upsert identical rows. Chunks with no
+    paper_id in their metadata (manual inserts, schema drift) are ignored — they
+    won't block a re-ingest.
 
+    The collection is read in bounded pages (limit/offset). A single unbounded
+    ``get()`` fails once the collection outgrows ChromaDB's SQLite bind-variable
+    ceiling; paging keeps this correct at any size.
+
+    Raises:
+        RuntimeError: if the index cannot be read. We deliberately do NOT treat a
+            read failure as "empty" — doing so silently re-ingests the entire
+            library (hours of redundant marker work). A genuinely fresh/empty
+            collection returns {} without error via the first empty page.
+    """
     counts: Counter[str] = Counter()
-    for md in (data.get("metadatas") or []):
-        if not md:
-            continue
-        pid = md.get("paper_id")
-        if pid:
-            counts[pid] += 1
+    offset = 0
+    while True:
+        try:
+            page = collection.get(
+                include=["metadatas"],
+                limit=_CHUNK_SCAN_PAGE_SIZE,
+                offset=offset,
+            )
+        except Exception as exc:  # noqa: BLE001
+            raise RuntimeError(
+                f"Could not read the existing chunk index from ChromaDB at "
+                f"offset={offset}. Refusing to continue, because treating the "
+                f"collection as empty here would re-ingest the entire library. "
+                f"Original error: {exc}"
+            ) from exc
+
+        metadatas = page.get("metadatas") or []
+        for md in metadatas:
+            if not md:
+                continue
+            pid = md.get("paper_id")
+            if pid:
+                counts[pid] += 1
+
+        if len(metadatas) < _CHUNK_SCAN_PAGE_SIZE:
+            break
+        offset += _CHUNK_SCAN_PAGE_SIZE
+
     return dict(counts)
 
 
@@ -165,6 +201,7 @@ def ingest(
     ref_marker_max_density: float | None = None,
     ack_marker_min_count:   int   | None = None,
     pipe_char_max_density:  float | None = None,
+    force_reingest:         bool  = False,
 ) -> dict[str, int]:
     """Embed every PDF in *resources_dir*/pdfs/ and upsert into Chroma.
 
@@ -248,6 +285,18 @@ def ingest(
     for source_path in source_paths:
         paper_id = source_path.stem
         entry    = catalog.get(paper_id)
+
+        # ── 0. Fast skip: already indexed → don't even extract ────────────
+        # Extraction is the costly step for the marker backend (layout + OCR
+        # models), so re-extracting papers already in Chroma would re-pay that
+        # on every ingest as the library grows. Skipping by presence keeps an
+        # incremental ingest proportional to the *new* PDFs only. Pass
+        # force_reingest=True to re-process everything (e.g. after changing
+        # chunk_size or upgrading a paper from PDF to cleaner TeX text).
+        if not force_reingest and existing_counts.get(paper_id):
+            print(f"[rag] skipped (already indexed): {source_path.name}")
+            tally["skipped_unchanged"] += 1
+            continue
 
         # ── 1. Extract ────────────────────────────────────────────────────
         # PDFs route through the configured backend (pdfplumber by default,

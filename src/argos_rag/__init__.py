@@ -2,8 +2,9 @@
 argos_rag — agent-based paper scraper with RAG retrieval over the gathered library.
 
 Public surface:
-    Argos        — orchestrator with `rag_search()` and `rag_retrieve()` methods
-    ChunkResult  — dataclass returned by `rag_retrieve()`
+    Argos           — orchestrator with `rag_search()` and `rag_retrieve()` methods
+    ChunkResult     — dataclass returned by `rag_retrieve()`
+    CitationBinding — rich chunk→paper trace carried in ChunkResult.metadata
 
 Typical usage:
 
@@ -24,7 +25,7 @@ Typical usage:
 """
 
 from .argos import Argos
-from .rag_retriever import ChunkResult, RAGRetriever
+from .rag_retriever import ChunkResult, CitationBinding, RAGRetriever
 
-__all__ = ["Argos", "ChunkResult", "RAGRetriever"]
+__all__ = ["Argos", "ChunkResult", "CitationBinding", "RAGRetriever"]
 __version__ = "0.1.0"

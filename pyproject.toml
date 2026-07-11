@@ -47,8 +47,12 @@ dev = [
 # Higher-quality (but slower + heavier) PDF text extraction via the marker
 # ML pipeline. Replaces pdfplumber globally when Argos(pdf_backend="marker").
 # First run downloads ~3-5GB of model checkpoints into hf_cache/.
+# weasyprint lets marker convert HTML/EPUB/DOCX-backed "PDFs"; without it those
+# documents fail with "No module named 'weasyprint'". On Windows it also needs
+# the GTK runtime libraries (Pango/Cairo) on PATH — see README.
 pdf-quality = [
     "marker-pdf",
+    "weasyprint",
 ]
 
 [project.urls]

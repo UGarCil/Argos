@@ -16,6 +16,7 @@ Usage:
 """
 
 import os
+import shutil
 import time
 import urllib.request
 import arxiv
@@ -40,6 +41,26 @@ MAX_SEARCH_RETRIES = 4
 # Starting back-off wait in seconds; doubles on each subsequent retry.
 # Sequence: 10 s → 20 s → 40 s → give up
 BACKOFF_BASE_SECONDS = 10
+
+# Per-connect/read timeout (seconds) for PDF downloads. urlretrieve inherits the
+# global socket default (None = block forever); a stalled arxiv mirror could
+# otherwise freeze the whole run. This bounds every socket read so a dead
+# connection raises instead of hanging.
+DOWNLOAD_TIMEOUT_SECONDS = 30
+DOWNLOAD_USER_AGENT = "argos-rag/0.1 (+https://github.com/UGarCil/Argos)"
+
+
+def _download_pdf(url: str, filepath, timeout: float = DOWNLOAD_TIMEOUT_SECONDS) -> None:
+    """Stream a PDF to *filepath* with a per-read socket timeout.
+
+    Replaces urllib.request.urlretrieve (which has no timeout) so a stalled
+    server aborts after *timeout* seconds. Raises on failure; callers keep their
+    existing try/except + partial-file cleanup.
+    """
+    request = urllib.request.Request(url, headers={"User-Agent": DOWNLOAD_USER_AGENT})
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        with open(filepath, "wb") as out_file:
+            shutil.copyfileobj(response, out_file)
 
 
 # ---------------------------------------------------------------------------
@@ -182,7 +203,7 @@ def download_papers(results: list[arxiv.Result], output_dir: str) -> list[dict]:
             # paper.pdf_url is the direct link to the PDF and is available
             # across all versions of the arxiv library. We use urllib instead
             # of Result.download_pdf() to avoid version compatibility issues.
-            urllib.request.urlretrieve(paper.pdf_url, filepath)
+            _download_pdf(paper.pdf_url, filepath)
             print(f"  -> Saved: {filename}\n")
             status = "downloaded"
         except Exception as exc:  # noqa: BLE001
@@ -294,7 +315,7 @@ def run(
 
         dest = store.path_for(paper_id)
         try:
-            urllib.request.urlretrieve(paper.pdf_url, dest)
+            _download_pdf(paper.pdf_url, dest)
             print(f"  -> downloaded as {paper_id}.pdf\n")
             store.note(paper_id, bib, found_by, "downloaded")
             tally["downloaded"] += 1
